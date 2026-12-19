@@ -13,13 +13,25 @@ export interface Project {
 }
 
 export interface CreatedWebhookDestination {
-  destination: { destinationId: string; projectId: string; url: string };
-  signingSecret: string;
+  id: string;
+  projectId: string;
+  url: string;
+  /** Shown once: null when Photon answers a create it has already seen as an idempotent replay. */
+  signingSecret: string | null;
 }
 
+/**
+ * How long one Photon call may take. Provisioning runs one task at a time per installation,
+ * so a call that never answers would hold that installation's queue forever.
+ */
+const DEFAULT_TIMEOUT_MS = 30_000;
+
 /** The few Photon API calls this App makes, each with the App's bearer token. */
-export function createPhotonApi(options: { apiOrigin: string; fetch?: Fetch }) {
-  const fetchImpl = options.fetch ?? fetch;
+export function createPhotonApi(options: { apiOrigin: string; fetch?: Fetch; timeoutMs?: number }) {
+  const baseFetch = options.fetch ?? fetch;
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const fetchImpl: Fetch = (input, init) =>
+    baseFetch(input, { ...init, signal: init?.signal ?? AbortSignal.timeout(timeoutMs) });
   const url = (path: string) => new URL(path, options.apiOrigin).href;
   const auth = (token: string) => ({ authorization: `Bearer ${token}` });
 
@@ -56,13 +68,13 @@ export function createPhotonApi(options: { apiOrigin: string; fetch?: Fetch }) {
      * and Photon accepting an App's token on this route, which it does not yet
      * (ENG-4010).
      */
-    createWebhookDestination(
+    async createWebhookDestination(
       token: string,
       projectId: string,
       input: { name: string; url: string; apiVersion: string; description?: string },
       idempotencyKey: string,
     ) {
-      return photonJson<CreatedWebhookDestination>(
+      const created = await photonJson<CreatedWebhookDestination>(
         fetchImpl,
         "Create webhook destination",
         url(`/v1/projects/${encodeURIComponent(projectId)}/webhooks/destinations`),
@@ -70,6 +82,29 @@ export function createPhotonApi(options: { apiOrigin: string; fetch?: Fetch }) {
           method: "POST",
           headers: { ...auth(token), "content-type": "application/json", "idempotency-key": idempotencyKey },
           body: JSON.stringify({ ...input, enabledEvents: ["message.received"] }),
+        },
+      );
+      if (typeof created.id !== "string" || created.id === "") {
+        throw new Error("Photon's created webhook destination has no `id`.");
+      }
+      return created;
+    },
+
+    /**
+     * A new signing secret for a destination, the previous one revoked at once. Null on an
+     * idempotent replay, like create's.
+     */
+    rotateWebhookSigningSecret(token: string, projectId: string, destinationId: string, idempotencyKey: string) {
+      return photonJson<{ signingSecret: string | null }>(
+        fetchImpl,
+        "Rotate webhook signing secret",
+        url(
+          `/v1/projects/${encodeURIComponent(projectId)}/webhooks/destinations/${encodeURIComponent(destinationId)}/secret-rotations`,
+        ),
+        {
+          method: "POST",
+          headers: { ...auth(token), "content-type": "application/json", "idempotency-key": idempotencyKey },
+          body: JSON.stringify({ overlapSeconds: 0 }),
         },
       );
     },
